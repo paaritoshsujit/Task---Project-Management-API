@@ -26,10 +26,98 @@ Content-Type: application/json
   "password": "password123"
 }
 
-# Once /users/me exists (step 6), a request needing auth will look like:
-#   GET {{baseUrl}}/users/me
-#   Authorization: Bearer {{login.response.body.accessToken}}
-# — pulling the token straight out of the login response above.
+###
+# @name me
+GET {{baseUrl}}/users/me
+Authorization: Bearer {{login.response.body.accessToken}}
+
+###
+# @name updateMe
+PATCH {{baseUrl}}/users/me
+Authorization: Bearer {{login.response.body.accessToken}}
+Content-Type: application/json
+
+{
+  "name": "Alice Updated"
+}
+
+###
+# @name createProject
+POST {{baseUrl}}/projects
+Authorization: Bearer {{login.response.body.accessToken}}
+Content-Type: application/json
+
+{
+  "name": "Website Revamp",
+  "description": "Q3 site redesign"
+}
+
+###
+# @name listProjects
+GET {{baseUrl}}/projects?page=1&limit=20&filter=all
+Authorization: Bearer {{login.response.body.accessToken}}
+
+###
+# @name getProject
+GET {{baseUrl}}/projects/{{createProject.response.body.id}}
+Authorization: Bearer {{login.response.body.accessToken}}
+
+###
+# @name updateProject
+PATCH {{baseUrl}}/projects/{{createProject.response.body.id}}
+Authorization: Bearer {{login.response.body.accessToken}}
+Content-Type: application/json
+
+{
+  "description": "Updated description"
+}
+
+###
+# @name registerSecondUser
+POST {{baseUrl}}/auth/register
+Content-Type: application/json
+
+{
+  "name": "Bob",
+  "email": "bob@example.com",
+  "password": "password123"
+}
+
+###
+# @name addMember
+POST {{baseUrl}}/projects/{{createProject.response.body.id}}/members
+Authorization: Bearer {{login.response.body.accessToken}}
+Content-Type: application/json
+
+{
+  "email": "bob@example.com",
+  "role": "EDITOR"
+}
+
+###
+# @name listMembers
+GET {{baseUrl}}/projects/{{createProject.response.body.id}}/members
+Authorization: Bearer {{login.response.body.accessToken}}
+
+###
+# @name updateMemberRole
+PATCH {{baseUrl}}/projects/{{createProject.response.body.id}}/members/{{registerSecondUser.response.body.user.id}}
+Authorization: Bearer {{login.response.body.accessToken}}
+Content-Type: application/json
+
+{
+  "role": "VIEWER"
+}
+
+###
+# @name removeMember
+DELETE {{baseUrl}}/projects/{{createProject.response.body.id}}/members/{{registerSecondUser.response.body.user.id}}
+Authorization: Bearer {{login.response.body.accessToken}}
+
+###
+# @name deleteProject
+DELETE {{baseUrl}}/projects/{{createProject.response.body.id}}
+Authorization: Bearer {{login.response.body.accessToken}}
 
 ###
 # @name refresh

@@ -15,10 +15,10 @@ Stack decisions locked in at the start: **JavaScript** (not TypeScript), **SQLit
 - [x] 2. Data modeling with Prisma
 - [x] 3. Express app skeleton
 - [x] 4. Auth: register / login / refresh / logout
-- [ ] 5. Auth middleware + RBAC
-- [ ] 6. Users endpoints
-- [ ] 7. Projects endpoints
-- [ ] 8. Project members endpoints
+- [x] 5. Auth middleware + RBAC
+- [x] 6. Users endpoints
+- [x] 7. Projects endpoints
+- [x] 8. Project members endpoints
 - [ ] 9. Tasks endpoints + optimistic concurrency
 - [ ] 10. Comments endpoints
 - [ ] 11. Rate limiting & hardening
@@ -360,4 +360,163 @@ one giant file mixing routing, permissions, validation, and DB queries.
 
 ---
 
-*(Sections for steps 5+ get appended here as we build them.)*
+## 5. Auth middleware + RBAC
+
+### Files
+
+- **`src/lib/roles.js`** — a rank map (`VIEWER: 1, EDITOR: 2, OWNER: 3`) and `hasMinRole(role,
+  minRole)`. Lets `requireProjectRole('EDITOR')` also allow an `OWNER` through, matching the PRD's
+  model where higher roles inherit lower roles' permissions, instead of every route needing to list
+  every allowed role explicitly.
+- **`src/middleware/requireAuth.js`** — reads `Authorization: Bearer <token>`, verifies the access
+  token's signature via `verifyAccessToken`, attaches `req.user = { id: payload.sub }`. Two failure
+  modes, both `401`: header missing/malformed, or the token is invalid/expired.
+- **`src/middleware/requireProjectRole.js`** — must run *after* `requireAuth` (reads `req.user`).
+  Looks up the caller's `ProjectMember` row for the project and checks `hasMinRole`. Two distinct
+  `403` paths: no membership row at all vs. a membership that ranks too low. `getProjectId` defaults
+  to `req.params.projectId` (works for project/member routes) but accepts a custom resolver — task
+  and comment routes don't have a `projectId` in the URL, so steps 9/10 will pass a resolver that
+  looks up the parent chain (task → projectId, comment → task → projectId) instead.
+
+### How it was verified before any real route existed
+
+`/users/me` (step 6) doesn't exist yet, so there was no HTTP route to hit. Instead, both middleware
+functions were called directly with fake `req`/`res`/`next` objects, real signed tokens, and real
+database rows (temporary test users/project/memberships, deleted immediately after) — a standard way
+to unit-test middleware in isolation without a running server. Confirmed: valid token → `next()` +
+`req.user` set; missing/invalid token → `401`; owner passes an owner-only check; **editor is rejected
+by an owner-only check** (`403`) but passes an editor-level one; a non-member is rejected outright even
+at the lowest tier. The test script lived only in the project root for the run and was deleted
+immediately after — nothing left behind.
+
+### Forward-looking note for step 7
+
+`requireProjectRole` only ever checks `ProjectMember` — it never special-cases `Project.ownerId`. So
+project creation must insert both a `Project` row *and* a `ProjectMember` row for the creator
+(role `OWNER`) together, or the owner would fail their own project's permission checks.
+
+---
+
+## 6. Users endpoints
+
+### Files
+
+- **`src/validators/userValidators.js`** — `updateMeSchema`: `name` and `email`, both optional (a
+  `PATCH` may update either or both).
+- **`src/controllers/userController.js`** — `getMe`, `updateMe`.
+- **`src/routes/users.js`** — `GET /users/me`, `PATCH /users/me`, both behind `requireAuth`. Mounted
+  at `/users` in `app.js`.
+
+### Key decisions
+
+**`getMe` re-fetches from the database** rather than trusting the decoded token for anything beyond
+identity (`req.user.id`). The access token can be up to 15 minutes old; the user's name/email may have
+changed since. The token proves *who*, never caches *what*.
+
+**`updateMe` deliberately excludes password changes.** The PRD's `PATCH /users/me` doesn't specify
+fields, but changing a password safely needs the *current* password re-confirmed (so a briefly-stolen
+access token can't be used to lock the real owner out) — a different-shaped operation than a generic
+profile patch, and not something to fold in by default. Left out; worth a dedicated endpoint if ever
+needed.
+
+**Email uniqueness on update** — checked manually (`findUnique` by email, compare against the caller's
+own id) before calling `update`, mirroring the same check in `register`.
+
+### Verified over real HTTP — the first time, not just in isolation
+
+Unlike step 5 (tested by calling middleware functions directly), this is the first route where
+`requireAuth` runs through the actual HTTP stack: no token → `401`; register → real token; `GET
+/users/me` with it → the user's own profile; `PATCH` updating name → reflected immediately; `PATCH` to
+an email already taken → `409`; a garbage token → `401`.
+
+---
+
+## 7. Projects endpoints
+
+### A real fix to `requireProjectRole`, not just a new feature
+
+Building real routes exposed a gap from step 5: when a `projectId` doesn't exist at all, the
+`ProjectMember` lookup simply finds nothing — indistinguishable, before this fix, from "you're not
+privileged enough." Those are different situations (`404` vs `403`), so `requireProjectRole` now
+checks project existence first (`404` if missing), then membership/role (`403` if insufficient). As a
+side effect it attaches `req.project`, so `getProject`/`updateProject`/`deleteProject` reuse it
+instead of re-querying.
+
+### Files
+
+- **`src/middleware/validate.js`** — extended to accept a `source` param (`'body'` default, or
+  `'query'`). Query-validated results land on `req.validatedQuery`, **not** `req.query` — confirmed by
+  a direct test that Express 5's `req.query` is a getter with no setter; assigning to it silently
+  no-ops instead of throwing, which would have been a very quiet bug to chase later.
+- **`src/validators/projectValidators.js`** — `createProjectSchema`, `updateProjectSchema`,
+  `listProjectsQuerySchema` (`page`/`limit`/`filter`, using `z.coerce.number()` since query params
+  always arrive as strings).
+- **`src/controllers/projectController.js`** — `createProject`, `listProjects`, `getProject`,
+  `updateProject`, `deleteProject`.
+- **`src/routes/projects.js`** — `router.use(requireAuth)` applied once for the whole resource,
+  rather than repeated on every line; each route then only adds what it additionally needs.
+
+### Key decisions
+
+**`createProject` inserts `Project` + owner's `ProjectMember` row together**, via Prisma's nested
+write — exactly the requirement flagged back in step 5's forward-looking note.
+
+**`listProjects`' authorization boundary is the query itself, not a middleware check.** There's no
+single resource in the URL for `requireProjectRole` to evaluate against a list endpoint, so the `WHERE`
+clause (`members: { some: { userId: req.user.id } }`) *is* the access control — a user can only ever
+receive projects they belong to. `filter=owned` narrows further to projects they own.
+
+**Pagination** — `page`/`limit` (limit/offset, capped at 100) chosen over cursor-based pagination for
+simplicity; the PRD allows either.
+
+### Verified live, the full matrix
+
+No-auth → `401`. Owner: create/read/update/delete all succeed. Outsider: read/update/delete on a real
+project all `403`. Nonexistent project ID → `404` (confirmed distinct from `403`). Out-of-range
+`limit` → `400`. List scoping → owner's list contains their project; outsider's list is empty, not
+filtered-after-the-fact.
+
+---
+
+## 8. Project members endpoints
+
+### Files
+
+- **`src/validators/projectMemberValidators.js`** — `addMemberSchema` (`email` + `role`),
+  `updateMemberRoleSchema` (`role`). Both restrict `role` to `EDITOR`/`VIEWER` — never `OWNER`.
+- **`src/controllers/projectMemberController.js`** — `addMember`, `listMembers`,
+  `updateMemberRole`, `removeMember`.
+- **`src/routes/projectMembers.js`** — `Router({ mergeParams: true })`, mounted at
+  `/projects/:projectId/members` from within `projects.js`.
+
+### `mergeParams: true`
+
+Express child routers don't inherit the parent's route params by default. Without this flag,
+`req.params` inside this router would only ever see `:userId`, never the parent's `:projectId` —
+and `requireProjectRole`'s default `req.params.projectId` lookup would silently break. `requireAuth`,
+applied once at the top of `projects.js`, still covers these nested routes for free, since middleware
+registered on a router applies to everything matched by it, including sub-routers mounted later.
+
+### Key decisions
+
+**Invite by `email`, role restricted to `EDITOR`/`VIEWER`.** Ownership is set once at project
+creation and isn't reassignable here — allowing an invite or role change to hand out `OWNER` would
+create real ambiguity about who the "true" owner is.
+
+**The owner's own `ProjectMember` row can't be touched by `PATCH`/`DELETE` on this resource.** Not a
+style choice — `requireProjectRole` checks `ProjectMember.role`, never `Project.ownerId`, directly. If
+the owner's row were demoted or deleted, `Project.ownerId` would still claim they own the project
+while every permission check said otherwise: a real, silent inconsistency. Both self-demotion and
+self-removal attempts are blocked with `400`.
+
+### Verified live, the full membership lifecycle
+
+Non-owner tries to invite → `403`. Invite a nonexistent email → `404`. Successful invite →
+**the invited user immediately gains real access** (confirmed by having them view the project right
+after being added, not just checking the database row). Duplicate invite → `409`. Role change →
+reflected immediately. Owner attempts to demote/remove themselves → `400` both times. Member removed
+→ access is actually revoked on their next request (`403`).
+
+---
+
+*(Sections for steps 9+ get appended here as we build them.)*

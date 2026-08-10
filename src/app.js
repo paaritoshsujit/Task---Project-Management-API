@@ -12,9 +12,10 @@ app.get('/health', (req, res) => {
 });
 
 app.use('/auth', require('./routes/auth'));
+app.use('/users', require('./routes/users'));
+app.use('/projects', require('./routes/projects'));
 
-// Resource routes (users, projects, tasks, comments) get mounted here
-// as each one is built.
+// Resource routes (tasks, comments) get mounted here as each one is built.
 
 app.use(notFoundHandler);
 app.use(errorHandler);
