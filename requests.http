@@ -5,3 +5,39 @@
 # @name health
 GET {{baseUrl}}/health
 
+###
+# @name register
+POST {{baseUrl}}/auth/register
+Content-Type: application/json
+
+{
+  "name": "Alice",
+  "email": "alice@example.com",
+  "password": "password123"
+}
+
+###
+# @name login
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{
+  "email": "alice@example.com",
+  "password": "password123"
+}
+
+# Once /users/me exists (step 6), a request needing auth will look like:
+#   GET {{baseUrl}}/users/me
+#   Authorization: Bearer {{login.response.body.accessToken}}
+# — pulling the token straight out of the login response above.
+
+###
+# @name refresh
+# The REST Client extension automatically resends cookies set by earlier
+# requests in this file, so no manual cookie handling needed here.
+POST {{baseUrl}}/auth/refresh
+
+###
+# @name logout
+POST {{baseUrl}}/auth/logout
+
