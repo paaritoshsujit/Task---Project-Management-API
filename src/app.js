@@ -14,8 +14,8 @@ app.get('/health', (req, res) => {
 app.use('/auth', require('./routes/auth'));
 app.use('/users', require('./routes/users'));
 app.use('/projects', require('./routes/projects'));
-
-// Resource routes (tasks, comments) get mounted here as each one is built.
+app.use('/tasks', require('./routes/tasks'));
+app.use('/comments', require('./routes/comments'));
 
 app.use(notFoundHandler);
 app.use(errorHandler);

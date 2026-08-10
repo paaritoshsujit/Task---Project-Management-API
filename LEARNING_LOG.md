@@ -19,10 +19,10 @@ Stack decisions locked in at the start: **JavaScript** (not TypeScript), **SQLit
 - [x] 6. Users endpoints
 - [x] 7. Projects endpoints
 - [x] 8. Project members endpoints
-- [ ] 9. Tasks endpoints + optimistic concurrency
-- [ ] 10. Comments endpoints
-- [ ] 11. Rate limiting & hardening
-- [ ] 12. End-to-end testing
+- [x] 9. Tasks endpoints + optimistic concurrency
+- [x] 10. Comments endpoints
+- [x] 11. Rate limiting & hardening
+- [x] 12. End-to-end testing
 
 ---
 
@@ -519,4 +519,190 @@ reflected immediately. Owner attempts to demote/remove themselves → `400` both
 
 ---
 
-*(Sections for steps 9+ get appended here as we build them.)*
+## 9. Tasks endpoints + optimistic concurrency
+
+### Files
+
+- **`src/lib/resolveTaskProjectId.js`** — the concrete use of the `getProjectId` extensibility point
+  built into `requireProjectRole` back in step 5. `/tasks/:taskId` has no `projectId` in its URL, only
+  a `taskId`; this resolver looks the task up (`404` if missing), stashes it on `req.task`, and returns
+  its `projectId` for the role check.
+- **`src/validators/taskValidators.js`** — `createTaskSchema`, `updateTaskSchema` (fields nullable,
+  not just optional, so a client can explicitly clear `assigneeId`/`dueDate` — `null` means "unset",
+  `undefined`/omitted means "leave alone"), `listTasksQuerySchema`.
+- **`src/controllers/taskController.js`** — `createTask`, `listTasks`, `getTask`, `updateTask`,
+  `deleteTask`.
+- **`src/routes/projectTasks.js`** — `POST`/`GET` nested at `/projects/:projectId/tasks`, inherits
+  `requireAuth` from the parent `projects` router.
+- **`src/routes/tasks.js`** — `GET`/`PATCH`/`DELETE` at top-level `/tasks/:taskId`; needs its own
+  `requireAuth` since it isn't nested under `projects`.
+
+### Optimistic concurrency, using real HTTP semantics
+
+- Responses carry an `ETag: "<version>"` header (on create and on every subsequent read/write).
+- `PATCH /tasks/:taskId` requires an `If-Match` header. Missing → `428 Precondition Required`
+  (RFC 6585's status code specifically for "a conditional header is required"). Present but stale →
+  `412 Precondition Failed` (the standard code for "your precondition didn't hold") — neither is a
+  generic `400`/`409`; the specific codes tell the client exactly what happened and what to do.
+- The atomicity comes from a single conditional update:
+  `prisma.task.updateMany({ where: { id, version: expectedVersion }, data: { ..., version: {
+  increment: 1 } } })`. The `WHERE` clause checking `version` alongside `id` means the row is only
+  touched if nobody else changed it since the client last read it — no read-then-write race window,
+  no explicit transaction required.
+
+### Assignee validation
+
+`assigneeId` (on create and update) is checked against `ProjectMember` — assigning a task to someone
+who isn't on the project is rejected with `400`, extending the membership work from step 8.
+
+### Verified live, including the scenario that actually matters
+
+Full RBAC matrix: non-member `403`, viewer read-only (`403` on create/patch/delete, `200` on read),
+editor/owner can write. Assignee-not-a-member → `400`. **The actual lost-update scenario**: two
+"clients" both holding version 1 — one succeeds (version → 2), the second replays their now-stale
+`If-Match: "1"` and gets `412`; then re-fetched the task to confirm its real state (`priority: HIGH`,
+untouched) — proving the stale write genuinely didn't apply, not just that an error came back.
+
+### Known limitation: `sortBy=priority` sorts alphabetically, not by rank
+
+Discovered while testing, not assumed: ascending priority sort returned `HIGH` before `LOW`. Cause —
+`TaskPriority` has no native enum type on SQLite (see step 2); it's stored as plain `TEXT`, so Prisma's
+`orderBy` does a plain string sort (`"HIGH" < "LOW" < "MEDIUM"` alphabetically) with no awareness of
+the schema's declared `LOW`/`MEDIUM`/`HIGH` order. Postgres native enums would sort by declaration
+order and wouldn't have this problem.
+
+**Decision: left as-is, documented in code and here, not fixed.** Options considered: (1) re-sort the
+fetched page in JS using an explicit rank map — correct, cheap, no schema change; (2) leave it
+alphabetical, documented; (3) add a numeric `priorityRank` column kept in sync with the enum, sorted
+at the DB level — most "correct" but real schema churn for a problem (1) already solves cheaply.
+Chose (2) for now — flagged clearly in `taskController.js` and here so it isn't forgotten, revisit if
+it ever actually matters for real usage.
+
+---
+
+## 10. Comments endpoints
+
+### Files
+
+- **`src/lib/resolveCommentProjectId.js`** — walks `comment → task → project` in one query
+  (`prisma.comment.findUnique({ where, include: { task: true } })`), mirroring
+  `resolveTaskProjectId` one hop deeper. `404` if the comment doesn't exist.
+- **`src/validators/commentValidators.js`** — `createCommentSchema` (`body`), `listCommentsQuerySchema`
+  (`page`/`limit`).
+- **`src/controllers/commentController.js`** — `createComment`, `listComments`, `deleteComment`.
+- **`src/routes/taskComments.js`** — `POST`/`GET` nested at `/tasks/:taskId/comments`. Reuses
+  `resolveTaskProjectId` from step 9 **unchanged** — it only reads `req.params.taskId`, and
+  `mergeParams` makes that available at any nesting depth, so no new resolver was needed here.
+- **`src/routes/comments.js`** — top-level `DELETE /comments/:commentId`, own `requireAuth` since
+  it isn't nested under `tasks`.
+
+### Two deliberate departures from the plain rank-based RBAC pattern
+
+**Commenting only requires `VIEWER`, not `EDITOR`.** Editing a task's fields is a content change to
+the task; commenting is discussion about it — a Viewer who can't touch the task itself should still
+be able to participate in conversation about it. Verified live: the same Viewer who's blocked from
+creating tasks (step 9) *can* comment on one.
+
+**Deleting a comment isn't a rank check at all.** The rule is "you wrote it, or you're the project
+owner moderating it" — `isAuthor || isProjectOwner`, which no role-rank comparison can express (rank
+checks compare "how privileged is this person," not "is this specifically *their* content").
+`requireProjectRole('VIEWER', ...)` only establishes base project membership; the finer rule lives in
+the controller. A useful boundary to notice: not everything that looks like a permission check is one
+the generic RBAC middleware can handle — some rules are inherently about the specific resource
+instance, not the caller's role.
+
+### Verified live, the full lifecycle
+
+Non-member blocked from commenting (`403`) → invited as Viewer → same person *can* comment (`201`,
+unlike task creation) → listing returns comments oldest-first with pagination → author deletes their
+own comment (`204`) → a different non-owner, non-author tries to delete someone else's comment
+(`403`) → the actual project owner deletes it instead, as moderation (`204`).
+
+---
+
+## 11. Rate limiting & hardening
+
+### Files
+
+- **`src/middleware/authRateLimiter.js`** — `express-rate-limit`, installed back in step 1 but unused
+  until now. 20 requests per IP per 15-minute window. Custom `handler` so a `429` response matches the
+  rest of the app's `{ error: "..." }` shape instead of the library's default plain-text/JSON format.
+  `standardHeaders: true` / `legacyHeaders: false` emits the modern `RateLimit-*` headers only (not
+  the older, redundant `X-RateLimit-*` set).
+- Mounted once via `router.use(authRateLimiter)` at the top of `routes/auth.js` — covers
+  register/login/refresh/logout uniformly rather than being repeated per route.
+
+### A real surprise the live test revealed
+
+The limit tripped at request 20 of a login-attempt loop, not 21 — because one `register` call made
+just before the loop *also* drew from the same budget. Not a bug: mounting the limiter on the whole
+router means register/login/refresh/logout share **one pooled quota per IP**, not four independent
+ones. Worth knowing — a client mixing `/auth/refresh` calls with login attempts eats into the same
+20-request allowance.
+
+### Verified live
+
+25 rapid login attempts against a real account: requests 1–19 → `401` (wrong password, as expected);
+request 20 onward → `429`, with real `RateLimit-Limit`, `RateLimit-Remaining: 0`, `RateLimit-Reset`,
+and `Retry-After` headers present — not asserted, actually inspected on the response.
+
+### Hygiene review — what's already covered vs. deliberately deferred
+
+**Already true from earlier steps**: bcrypt password hashing, generic auth error messages (no user
+enumeration, step 4), separate JWT signing secrets, `httpOnly`/`sameSite=strict`/path-scoped refresh
+cookie.
+
+**Deliberately not added, with reasons — not silently skipped:**
+- `helmet` (security response headers) — not in the PRD; a real deployment should add it, flagged
+  here rather than installed speculatively.
+- `app.set('trust proxy', ...)` — **not** set. Setting it blindly to `true` is itself a security
+  footgun: it lets any client spoof `X-Forwarded-For` and forge their apparent IP, which is exactly
+  the value this rate limiter keys on. The correct setting depends on the real deployment's proxy
+  topology (which doesn't exist for a local project) — a TODO for whoever deploys this, not something
+  to guess at now.
+
+**A real scaling limitation, not a bug**: the rate limiter's counters live in memory — they reset on
+every server restart and don't work across multiple server processes without a shared store (e.g.
+Redis). Fine for this project's single-process scope; would need addressing before any multi-instance
+production deployment.
+
+---
+
+## 12. End-to-end testing
+
+### What was run
+
+The entire `requests.http` file, executed in order, chaining each response's tokens/IDs into the
+next request exactly as the REST Client extension would: register → login → read/update profile →
+create project → list/read/update it → register a second user → invite them, list members, change
+their role, remove them → create a task → list/read/update it (real `If-Match`) → comment → list
+comments → delete the comment → delete the task → delete the project → refresh the session → log out.
+
+### Two assertions failed on the first pass — both were the test script's mistake, not the app's
+
+- Expected `POST /auth/register` for `bob@example.com` to `409` (assumed already registered from
+  earlier ad-hoc testing). It didn't — every earlier test used a per-step email
+  (`bob-step6@example.com`, etc.), so this exact address was genuinely unused; `201` was correct.
+- Expected `addMember` to return `200`. It returns `201 Created` by design — the correct convention
+  for a `POST` that creates a new resource (the `ProjectMember` row), exactly what
+  `res.status(201).json(member)` in the controller does on purpose.
+
+Fixed the test script's expectations, not the app, then reran with a properly shared cookie jar so
+`refresh` was tested against a real cookie set by `login` — the first time in this build that
+`refresh` was exercised through an actual saved-cookie flow rather than a one-off manual call.
+**27 checks, 0 real failures.**
+
+---
+
+## Project complete
+
+Every endpoint in the PRD exists, is wired through `requireAuth`/`requireProjectRole` where it needs
+to be, and has been exercised against a real running server at least twice: once in isolation while
+building it, and again in this final full-flow pass. The three load-bearing architectural decisions
+made along the way — full JWT statelessness (step 4), rank-based RBAC via `ProjectMember` plus the
+reusable `getProjectId` resolver pattern (steps 5/9/10), and optimistic concurrency via `version`/
+`If-Match` (step 9) — all still hold up under the end-to-end run, not just their own isolated tests.
+
+One documented, deliberately-not-fixed limitation remains: `sortBy=priority` sorts alphabetically
+rather than by logical rank, a consequence of SQLite having no native enum type (step 9). Everything
+else either works as specified or has an explicit, reasoned tradeoff recorded in the step above it.

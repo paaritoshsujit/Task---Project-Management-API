@@ -5,6 +5,12 @@
 # @name health
 GET {{baseUrl}}/health
 
+# Every /auth/* route below shares ONE rate-limit budget per IP (20
+# requests / 15 min) — it's not 20 register attempts + 20 login attempts
+# separately, they draw from the same pool. Re-running these blocks a lot
+# while testing will eventually 429; that's expected, just wait 15 minutes
+# or restart the server (the limiter's counters are in-memory).
+
 ###
 # @name register
 POST {{baseUrl}}/auth/register
@@ -112,6 +118,66 @@ Content-Type: application/json
 ###
 # @name removeMember
 DELETE {{baseUrl}}/projects/{{createProject.response.body.id}}/members/{{registerSecondUser.response.body.user.id}}
+Authorization: Bearer {{login.response.body.accessToken}}
+
+###
+# @name createTask
+POST {{baseUrl}}/projects/{{createProject.response.body.id}}/tasks
+Authorization: Bearer {{login.response.body.accessToken}}
+Content-Type: application/json
+
+{
+  "title": "Fix login bug",
+  "priority": "HIGH"
+}
+
+###
+# @name listTasks
+GET {{baseUrl}}/projects/{{createProject.response.body.id}}/tasks?status=TODO&sortBy=createdAt&sortOrder=desc
+Authorization: Bearer {{login.response.body.accessToken}}
+
+###
+# @name getTask
+GET {{baseUrl}}/tasks/{{createTask.response.body.id}}
+Authorization: Bearer {{login.response.body.accessToken}}
+
+### Optimistic concurrency: If-Match must equal the task's current `version`
+# (returned as both the ETag header and the `version` field in the body).
+# Sending the wrong value on purpose here returns 412 — bump it to match
+# getTask's response to see a successful 200.
+# @name updateTask
+PATCH {{baseUrl}}/tasks/{{createTask.response.body.id}}
+Authorization: Bearer {{login.response.body.accessToken}}
+If-Match: "1"
+Content-Type: application/json
+
+{
+  "status": "IN_PROGRESS"
+}
+
+###
+# @name createComment
+POST {{baseUrl}}/tasks/{{createTask.response.body.id}}/comments
+Authorization: Bearer {{login.response.body.accessToken}}
+Content-Type: application/json
+
+{
+  "body": "Looks good to me!"
+}
+
+###
+# @name listComments
+GET {{baseUrl}}/tasks/{{createTask.response.body.id}}/comments?page=1&limit=20
+Authorization: Bearer {{login.response.body.accessToken}}
+
+### Only the comment's author or the project owner can delete it (403 otherwise).
+# @name deleteComment
+DELETE {{baseUrl}}/comments/{{createComment.response.body.id}}
+Authorization: Bearer {{login.response.body.accessToken}}
+
+###
+# @name deleteTask
+DELETE {{baseUrl}}/tasks/{{createTask.response.body.id}}
 Authorization: Bearer {{login.response.body.accessToken}}
 
 ###

@@ -27,5 +27,6 @@ router.delete('/:projectId', requireProjectRole('OWNER'), projectController.dele
 // requireAuth above already covers everything matched by this router,
 // including these nested routes — no need to reapply it here.
 router.use('/:projectId/members', require('./projectMembers'));
+router.use('/:projectId/tasks', require('./projectTasks'));
 
 module.exports = router;
