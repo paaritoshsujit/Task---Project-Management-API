@@ -1,0 +1,303 @@
+# Learning Log — Task & Project Management API
+
+This document tracks every major decision made while building this API, and *why* it was made.
+The PRD lives in the project brief; this file is the running commentary on top of it — useful for
+looking back later and remembering why something is the way it is, instead of re-deriving it from code.
+
+Stack decisions locked in at the start: **JavaScript** (not TypeScript), **SQLite via Prisma**
+(not Postgres) for zero-setup local development, **Express**.
+
+---
+
+## Roadmap
+
+- [x] 1. Project scaffolding & tooling
+- [x] 2. Data modeling with Prisma
+- [x] 3. Express app skeleton
+- [ ] 4. Auth: register / login / refresh / logout
+- [ ] 5. Auth middleware + RBAC
+- [ ] 6. Users endpoints
+- [ ] 7. Projects endpoints
+- [ ] 8. Project members endpoints
+- [ ] 9. Tasks endpoints + optimistic concurrency
+- [ ] 10. Comments endpoints
+- [ ] 11. Rate limiting & hardening
+- [ ] 12. End-to-end testing
+
+---
+
+## 1. Project scaffolding & tooling
+
+### `npm init -y`
+Created `package.json`, the manifest that lists dependencies and run scripts — how anyone
+(including future-you) reproduces this environment with `npm install`.
+
+### Dependencies
+
+| Package | Type | Why |
+|---|---|---|
+| `express` | runtime | HTTP framework — routes requests to handler functions. We're on **v5**: in Express 4, an error thrown inside an `async` route handler hangs the request forever unless you manually `try/catch` and call `next(err)`. Express 5 catches those rejections automatically and forwards them to error-handling middleware. |
+| `@prisma/client` | runtime | The generated, typed query client your app code actually imports and calls (`prisma.user.create(...)`, etc.). |
+| `prisma` | dev | The CLI for Prisma — migrations, codegen, `prisma studio`. Not needed at runtime, only while developing. |
+| `bcrypt` | runtime | One-way password hashing. Raw passwords are never stored or compared directly. |
+| `jsonwebtoken` | runtime | Signs and verifies JWT access/refresh tokens. |
+| `zod` | runtime | Schema validation for request bodies/params — rejects malformed input before it reaches business logic. |
+| `express-rate-limit` | runtime | Caps requests per IP; applied to `/auth/*` to blunt brute-force login/register attempts. |
+| `dotenv` | runtime | Loads `.env` into `process.env` so secrets/config live outside source code. |
+| `cookie-parser` | runtime | The refresh token is stored in an `httpOnly` cookie (not the JSON response body) so client-side JS — and therefore XSS — can't read it. This middleware parses incoming cookies into `req.cookies`. |
+| `nodemon` | dev | Restarts the server on file save during development. |
+
+**Note:** initially installed the `cuid` npm package to generate IDs, then removed it — Prisma has
+`cuid()` built into its own schema language (`@default(cuid())`), so a separate runtime package was
+redundant dead weight.
+
+### Folder structure
+
+```
+src/
+  routes/        "which URL maps to which handler" — just wiring, no logic
+  controllers/   the actual request-handling logic
+  middleware/    auth checks, RBAC checks, error handling — run *before* controllers
+  validators/    zod schemas, one per endpoint/action
+  lib/           shared setup, e.g. the single Prisma client instance
+```
+
+Each file has one job. When a bug is "wrong data shape," check `validators/`; when it's "wrong
+permissions," check `middleware/`. A single `server.js` with everything inline stops being readable
+once the route count grows past a handful.
+
+### `package.json` scripts
+
+```json
+"scripts": {
+  "dev": "nodemon src/server.js",
+  "start": "node src/server.js"
+}
+```
+`dev` auto-restarts on save (nodemon); `start` is the plain-`node` production entrypoint.
+`main` points at `src/server.js` (written in step 3).
+
+### `.env`, `.env.example`, `.gitignore`
+
+- `.env` holds real secrets — two independently-generated 256-bit random strings for JWT signing
+  (`JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`) plus `DATABASE_URL` and `PORT`. It is git-ignored and
+  never committed.
+- `.env.example` documents the *shape* of required config (with placeholder values) so anyone
+  cloning the repo knows what to set, without leaking real secrets.
+- Two separate JWT secrets (access vs. refresh) mean that if one leaks or needs rotating, it can be
+  replaced without invalidating the other token type.
+- `.gitignore` also excludes `node_modules/` (reproducible via `npm install`, shouldn't bloat the
+  repo) and the SQLite `dev.db` file (generated database state, not source).
+
+---
+
+## 2. Data modeling with Prisma
+
+### The schema
+
+Five models, three enums, in `prisma/schema.prisma`:
+
+- **`User`** — id, name, email (unique), passwordHash, createdAt.
+- **`Project`** — id, name, description, ownerId, createdAt.
+- **`ProjectMember`** — join table: `(projectId, userId)` composite primary key + a `role` enum
+  (`OWNER` / `EDITOR` / `VIEWER`).
+- **`Task`** — id, projectId, title, description, status enum (`TODO`/`IN_PROGRESS`/`DONE`),
+  priority enum (`LOW`/`MEDIUM`/`HIGH`), assigneeId (nullable), dueDate (nullable), `version` Int,
+  createdAt, updatedAt.
+- **`Comment`** — id, taskId, authorId, body, createdAt.
+
+### Key decisions
+
+**Enums over plain strings** — `ProjectRole`, `TaskStatus`, `TaskPriority` constrain a field to a
+fixed set of values at the schema level, so typos or out-of-set values can't get written. SQLite has
+no native enum type, so Prisma emulates it (TEXT column + validation in Prisma Client); on Postgres
+it'd be a real native enum, but the application code is identical either way.
+
+**`cuid()` IDs, not auto-increment integers** — sequential integer IDs leak information
+(`/projects/48` reveals there are ~48 projects, and lets an attacker enumerate `/projects/1`,
+`/projects/2`, ...); `cuid()` values are unguessable. They're also generated client-side before the
+insert happens, which matters once code needs to reference a not-yet-saved record.
+
+**`ProjectMember` as its own table — the key decision in this schema.** A user's role isn't global,
+it's *per project* (owner on Project A, viewer on Project B). That's a many-to-many relationship
+between `User` and `Project` *plus* extra data attached to each pairing (the role) — which can't be
+represented as a single column on `User`, it needs one row per (user, project) pair. The composite
+primary key `@@id([projectId, userId])` also enforces "one role per user per project" automatically.
+
+**`Task.version`** — an integer starting at 1, bumped on every update. This is the optimistic-
+concurrency mechanism the PRD calls for: a client updating a task must state which version it's
+updating; if someone else already changed it in the meantime, the update is rejected instead of
+silently overwriting their change. The actual `If-Match` check is wired up in step 9 — the column
+exists now so the field is part of every task from day one.
+
+**Cascade behavior (`onDelete`)** — what happens to dependent rows when a parent is deleted:
+- Delete a `Project` → its `ProjectMember`s and `Task`s cascade-delete (a task can't outlive its project).
+- Delete a `Task` → its `Comment`s cascade-delete.
+- Delete a `User` assigned to a task → the task survives, `assigneeId` becomes `null` (losing task
+  history because someone left the team would be a bad default).
+- Delete a `User` who owns projects or wrote comments → those cascade-delete too, for simplicity.
+  (The PRD has no "delete user" endpoint, so this path isn't reachable yet — worth revisiting if one
+  is ever added.)
+
+**Indexes** — `@@index([projectId, status])` and `@@index([projectId, assigneeId])` on `Task`,
+supporting the PRD's requirement to filter `GET /projects/:id/tasks` by status/assignee without a
+full table scan.
+
+### The migration
+
+`npx prisma migrate dev --name init` generated a plain SQL file
+(`prisma/migrations/20260810101316_init/migration.sql`) describing exactly how to build these tables,
+and applied it to a new `dev.db` SQLite file. Unlike `prisma db push` (syncs schema, no history),
+`migrate dev` keeps a versioned, ordered log of every schema change — the same tool used against a
+real production database, and what allows reproducing or rolling back schema state later.
+
+### Detour: Prisma 7's client generation changed
+
+Two surprises from Prisma's newer major version, both now resolved:
+
+1. Prisma's new default generator (`prisma-client`) emits **ESM TypeScript source files** meant to
+   be run through a build step. Since this project deliberately uses plain JavaScript/CommonJS with
+   no build step, the generator was switched to the classic `prisma-client-js` provider, which emits
+   ready-to-`require()` JS.
+2. Prisma 7 also removed direct database connections from `PrismaClient` — it now *requires* an
+   explicit **driver adapter** package that performs the actual DB connection, which `PrismaClient`
+   sits on top of. For SQLite that's `@prisma/adapter-better-sqlite3` (backed by the native
+   `better-sqlite3` module), installed and wired into `src/lib/prisma.js`:
+   ```js
+   const { PrismaClient } = require('../generated/prisma');
+   const { PrismaBetterSqlite3 } = require('@prisma/adapter-better-sqlite3');
+
+   const adapter = new PrismaBetterSqlite3({ url: process.env.DATABASE_URL });
+   const prisma = new PrismaClient({ adapter });
+
+   module.exports = prisma;
+   ```
+   This is the single shared client instance every controller will import from `lib/prisma.js`.
+
+---
+
+## 3. Express app skeleton
+
+### Files
+
+- **`src/app.js`** — builds and configures the Express app (middleware, routes) and exports it, but
+  never calls `.listen()`.
+- **`src/server.js`** — the only file that calls `app.listen()`, after loading `.env` via
+  `require('dotenv').config()`.
+
+Split for testability: tools like `supertest` can import `app` directly and fire requests at it
+in-process, without binding a real port. Same "one file, one job" reasoning as the `lib/` /
+`controllers/` split from step 1.
+
+### Global middleware
+
+- **`express.json()`** — parses the raw request body as JSON into `req.body`. Without it, `req.body`
+  is `undefined` on every request; every controller from step 4 onward depends on it.
+- **`cookie-parser`** — parses the `Cookie` header into `req.cookies`. Not used yet, but step 4's
+  refresh-token flow reads the refresh token out of an `httpOnly` cookie, so it's wired in globally
+  now.
+
+### `GET /health`
+
+A trivial, unauthenticated endpoint confirming the server booted and is answering requests. Not in
+the PRD, but standard system-design hygiene — load balancers/uptime monitors ping something like this
+in real deployments, and it's the fastest way to sanity-check a fresh boot.
+
+### Middleware order (and the 404/error handlers)
+
+Express middleware and routes run top-to-bottom in registration order.
+`notFoundHandler` is registered *after* every real route — it only fires when nothing above it
+matched, which is exactly what "404" means. `errorHandler` is registered last and **must take exactly
+4 arguments** (`err, req, res, next`) — Express uses a middleware function's arity specifically to
+detect that it's an error handler; a 3-argument version is treated as regular middleware and never
+receives the error.
+
+### `AppError`
+
+`src/lib/AppError.js` — a small `Error` subclass carrying an HTTP `statusCode`. Combined with Express
+5's automatic catching of thrown/rejected errors in `async` route handlers (see step 1), any future
+controller can do:
+```js
+if (!project) throw new AppError('Project not found', 404);
+```
+inline, no `try/catch`, no manual `next(err)` — it propagates straight to `errorHandler`.
+
+`errorHandler`'s logic: if the error has a `statusCode`, it's an expected/deliberate error
+(404/403/409/etc.) — send its message as-is, don't log it as a bug. If not, it's an unexpected crash —
+log the full error server-side, but respond with a generic `"Internal server error"` rather than
+leaking a stack trace or implementation detail to the client.
+
+### Verified manually
+
+Started the dev server and hit it with curl: `GET /health` → `200 {"status":"ok"}`,
+`GET /nope` → `404 {"error":"Not found"}`. Both behaved as designed.
+
+---
+
+## Core concepts
+
+### JWT access + refresh tokens
+
+A JWT (JSON Web Token) is a signed, self-contained string encoding claims like
+`{ userId: "abc123", iat: ..., exp: ... }`. Anyone can *read* it (it's just base64, not encrypted),
+but nobody can *forge or modify* it without the signing secret — so the server can trust it just by
+checking the signature, with no database lookup on every request.
+
+**Why two tokens instead of one?** Tokens sent on *every* request are more exposed, so they should be
+short-lived — but a purely short-lived token would force re-login every few minutes, which is bad UX.
+Splitting into two tokens resolves that by giving each a different job and risk profile:
+
+| | Access token | Refresh token |
+|---|---|---|
+| Purpose | Proves identity on every API call | Only used to mint a new access token |
+| Sent on | Every request (`Authorization` header) | Only to `POST /auth/refresh` |
+| Storage (client) | In-memory / JS-reachable | `httpOnly` cookie — not readable by JS |
+| Lifetime | Short (15m) | Long (7d) |
+| If stolen | ~15 min of access, then dead | Much worse — which is why it's locked behind `httpOnly` so XSS can't read it |
+
+**Why these expiries?**
+- **Access = 15m** — short enough that a leaked token (XSS, a stray log line) self-heals quickly with
+  no revocation needed; long enough to avoid refreshing on every other request.
+- **Refresh = 7d** — long enough to avoid annoying re-logins; short enough to bound the damage of a
+  compromised token, and gives a natural hook for future revocation (e.g. "log out all devices" =
+  delete stored refresh tokens server-side).
+
+**The flow:**
+1. `POST /auth/login` → server verifies password, issues both tokens. Access token in the JSON
+   response body; refresh token in an `httpOnly` cookie.
+2. Every request → client sends the access token via `Authorization` header; server verifies
+   signature + expiry, no DB hit.
+3. Access token expires → next request 401s → client silently calls `POST /auth/refresh` (browser
+   auto-sends the cookie) → server validates the refresh token, issues a fresh access token.
+4. `POST /auth/logout` → server invalidates the refresh token, ending the session for real.
+
+Implemented in step 4.
+
+### Why `routes/`, `middleware/`, `validators/`, `controllers/`, `lib/` are separate
+
+A request flows through the app like an assembly line — each folder is one station:
+
+- **`routes/`** — pure address book: "`POST /projects/:id/tasks` → call this controller." No logic.
+- **`middleware/`** — functions that run *before* a controller, each handling one cross-cutting
+  concern shared by many routes. Signature `(req, res, next)`: inspect/modify the request, then
+  `next()` to continue or short-circuit with an error response. Chained in order, e.g.
+  rate-limit → auth → validation → RBAC → controller. Examples we'll write: `requireAuth` (verify JWT,
+  attach `req.user`), `requireProjectRole('editor')` (RBAC), the rate limiter, a final error handler.
+- **`validators/`** — zod schemas describing exactly what a valid request body/query/params look like
+  for one action. Runs early in the middleware chain, rejecting malformed requests with a 400 before
+  they reach the controller or database.
+- **`controllers/`** — the actual business logic. By the time a request arrives here, middleware has
+  already confirmed: rate limit ok, user authenticated, input well-formed, user permitted. The
+  controller's job narrows to: talk to the database (via Prisma), apply business rules, shape the
+  response.
+- **`lib/`** — shared infrastructure imported from multiple places, not tied to one route. Main
+  example: a single `PrismaClient` instance created once and exported — Prisma recommends reusing one
+  client per app rather than each controller creating its own, to avoid exhausting DB connections.
+
+The payoff: each concern is independently testable and locatable. Permission bug → look in
+`middleware/`. Bad input crashing instead of 400ing → look in `validators/`. Nothing is tangled into
+one giant file mixing routing, permissions, validation, and DB queries.
+
+---
+
+*(Sections for steps 4+ get appended here as we build them.)*

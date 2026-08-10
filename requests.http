@@ -1,0 +1,7 @@
+### Variables 
+@baseUrl = http://localhost:3000
+
+###
+# @name health
+GET {{baseUrl}}/health
+
