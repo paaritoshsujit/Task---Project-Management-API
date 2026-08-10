@@ -14,7 +14,7 @@ Stack decisions locked in at the start: **JavaScript** (not TypeScript), **SQLit
 - [x] 1. Project scaffolding & tooling
 - [x] 2. Data modeling with Prisma
 - [x] 3. Express app skeleton
-- [ ] 4. Auth: register / login / refresh / logout
+- [x] 4. Auth: register / login / refresh / logout
 - [ ] 5. Auth middleware + RBAC
 - [ ] 6. Users endpoints
 - [ ] 7. Projects endpoints
@@ -234,6 +234,66 @@ Started the dev server and hit it with curl: `GET /health` → `200 {"status":"o
 
 ---
 
+## 4. Auth: register / login / refresh / logout
+
+### The statelessness decision
+
+Before writing code, we weighed two architectures for the refresh token: DB-tracked with rotation
+(real server-side revocation, small schema addition) vs. fully stateless (pure JWT, no DB record,
+"logout" only clears the cookie). Chose **fully stateless**, explicitly because REST's statelessness
+constraint says no request should depend on server-held session state — and confirmed the real cost
+of that choice by testing it (see below), rather than just accepting it on faith.
+
+### Files
+
+- **`src/lib/tokens.js`** — `signAccessToken`/`signRefreshToken`/`verify*` wrapping `jsonwebtoken`.
+  The user ID is stored under the `sub` claim — JWT's standard "subject" field, the spec-defined place
+  for "who this token is about."
+- **`src/validators/authValidators.js`** — zod schemas for register/login. Using Zod v4's top-level
+  `z.email()` (the `.email()` chained method is deprecated in v4).
+- **`src/middleware/validate.js`** — generic `validate(schema)` middleware: runs `schema.safeParse`
+  (never throws), converts a failure into `AppError(message, 400)` via `next()`, or replaces
+  `req.body` with the parsed/sanitized data on success. Because `z.object()` strips unrecognized keys
+  by default, this also quietly discards any extra fields a client tries to sneak into the body.
+- **`src/controllers/authController.js`** — `register`, `login`, `refresh`, `logout`.
+- **`src/routes/auth.js`** — mounted at `/auth` in `app.js`.
+
+### Notable decisions inside the controller
+
+- **Register auto-logs-in** — issues both tokens immediately after creating the user, same as login,
+  via a shared `issueTokenPair` helper. Better UX than forcing a separate login call right after
+  signing up.
+- **Same generic error for "no such user" and "wrong password"** — both produce
+  `401 { error: "Invalid email or password" }`. Distinguishing them (e.g. "no account with that
+  email") would let an attacker enumerate which emails are registered.
+- **`passwordHash` is stripped before every response** — `toPublicUser()` destructures it out. It
+  must never leave the server, even in a response to the account's own owner.
+- **Refresh cookie is scoped `path: '/auth'`** — the browser only attaches it on requests to
+  `/auth/*`, not on every API call. It's also `httpOnly` (unreadable by JS — the actual point of using
+  a cookie over `localStorage` here) and `sameSite: 'strict'` (never sent cross-site, blunting CSRF).
+- **`refresh` cannot rotate the token** — rotation means "remember that this exact token was already
+  used, reject reuse," which is server-held state. Having chosen full statelessness, refresh can only
+  verify the signature and hand back a new access token; the same refresh token remains valid and
+  reusable until its own expiry.
+
+### Proven, not just claimed: the statelessness tradeoff
+
+Manually walked through: login → capture the refresh token value → logout → replay that *same* token
+value against `/auth/refresh`. It succeeded and returned a fresh access token — logout never touched
+it server-side, it only told the browser to drop its cookie (`Set-Cookie: refreshToken=; Expires=...
+1970`). A copy of the token made before logout stays valid for its full 7-day life. This is the
+concrete, load-bearing consequence of choosing statelessness over DB-tracked revocation — bounded by
+keeping the refresh expiry short-ish and the cookie `httpOnly`/HTTPS-only, not eliminated.
+
+### Verified manually
+
+`curl` walkthrough covering: successful register (201, cookie set, no `passwordHash` in response),
+duplicate email (409), wrong password (401, generic message), validation failure (400, all zod
+messages joined), login, refresh via cookie, logout (204, cookie cleared), and the replay-after-logout
+case above.
+
+---
+
 ## Core concepts
 
 ### JWT access + refresh tokens
@@ -300,4 +360,4 @@ one giant file mixing routing, permissions, validation, and DB queries.
 
 ---
 
-*(Sections for steps 4+ get appended here as we build them.)*
+*(Sections for steps 5+ get appended here as we build them.)*

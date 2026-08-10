@@ -4,4 +4,10 @@ node_modules/
 *.db-journal
 dev.db
 
+# AI coding assistant reference docs / local tool config — not app source
+/.claude
+/.agents
+/.windsurf
+skills-lock.json
+
 /src/generated/prisma
